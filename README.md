@@ -649,3 +649,20 @@ Manager API. Set these to register four extra read-only tools — `SearchAlertsT
 The client only calls `_cat/indices`, `_mapping`, `_search` and `_count`. Give it a dedicated
 user whose role has only `read`/`indices:admin/mappings/get` on `wazuh-*` plus
 `cluster_composite_ops_ro`.
+
+### Reaching a localhost-only indexer through Teleport
+
+All-in-one Wazuh installs bind the indexer to `127.0.0.1`. Instead of exposing 9200, set
+`WAZUH_INDEXER_TUNNEL=<login>@<node>` and the server runs
+`tsh ssh -N -L 127.0.0.1:9200:127.0.0.1:9200 <login>@<node>` on the first indexer call,
+restarts it if it dies (e.g. after `tsh login`), and stops it on exit. `WAZUH_INDEXER_URL`
+then defaults to `https://127.0.0.1:9200`, which matches the default indexer certificate,
+so point `WAZUH_INDEXER_SSL_VERIFY` at a copy of the Wazuh `root-ca.pem` for full verification.
+
+| Variable | Default |
+|---|---|
+| `WAZUH_INDEXER_TUNNEL` | *(unset)* |
+| `WAZUH_INDEXER_TUNNEL_LOCAL_PORT` | `9200` |
+| `WAZUH_INDEXER_TUNNEL_REMOTE` | `127.0.0.1:9200` |
+| `WAZUH_INDEXER_TSH` | `tsh` on PATH |
+| `WAZUH_INDEXER_SSL_VERIFY` | `true`, `false`, or a CA file path |

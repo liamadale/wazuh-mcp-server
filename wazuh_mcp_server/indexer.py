@@ -9,11 +9,13 @@ Use a dedicated indexer user with read-only permissions anyway.
 
 import logging
 import re
+import ssl
 from typing import Any, Dict, List, Optional
 
 import httpx
 
 from .config import IndexerConfig
+from .tunnel import TshTunnel, TunnelError
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +32,23 @@ class IndexerClient:
 
     def __init__(self, config: IndexerConfig) -> None:
         self.config = config
+        verify = config.ssl_verify
+        if isinstance(verify, str):
+            verify = ssl.create_default_context(cafile=verify)
         self._client = httpx.AsyncClient(
             base_url=config.url,
-            verify=config.ssl_verify,
+            verify=verify,
             timeout=config.timeout,
             auth=(config.username, config.password),
         )
+        self.tunnel: Optional[TshTunnel] = None
+        if config.tunnel:
+            self.tunnel = TshTunnel(
+                target=config.tunnel,
+                local_port=config.tunnel_local_port,
+                remote=config.tunnel_remote,
+                tsh=config.tsh or None,
+            )
 
     # -- helpers -------------------------------------------------------------------------
 
@@ -60,6 +73,11 @@ class IndexerClient:
         return "all" if self.config.allow_system_indices else "open"
 
     async def _request(self, method: str, url: str, **kwargs) -> Any:
+        if self.tunnel:
+            try:
+                await self.tunnel.ensure()
+            except TunnelError as e:
+                raise IndexerError(str(e)) from e
         try:
             response = await self._client.request(method, url, **kwargs)
         except httpx.HTTPError as e:
@@ -142,6 +160,8 @@ class IndexerClient:
 
     async def close(self) -> None:
         await self._client.aclose()
+        if self.tunnel:
+            self.tunnel.close()
 
 
 def build_alert_query(

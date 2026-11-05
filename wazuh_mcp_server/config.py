@@ -5,7 +5,7 @@ Configuration management for Wazuh MCP Server.
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Union
 
 
 @dataclass
@@ -50,10 +50,16 @@ class IndexerConfig:
     url: str = ""
     username: str = ""
     password: str = ""
-    ssl_verify: bool = True
+    # True/False, or a path to a CA bundle (e.g. the Wazuh root-ca.pem) to verify against.
+    ssl_verify: Union[bool, str] = True
     timeout: int = 30
     max_size: int = 200
     allow_system_indices: bool = False
+    # Teleport tunnel: "<login>@<node>" to reach an indexer that only listens on localhost.
+    tunnel: str = ""
+    tunnel_local_port: int = 9200
+    tunnel_remote: str = "127.0.0.1:9200"
+    tsh: str = ""
 
     @property
     def enabled(self) -> bool:
@@ -66,12 +72,20 @@ class IndexerConfig:
         Username and password fall back to the Manager API ones (WAZUH_PROD_*) when unset, for
         setups that use the same read-only account name and password on both services.
         """
+        tunnel = os.getenv(f"{prefix}_TUNNEL", "").strip()
+        local_port = int(os.getenv(f"{prefix}_TUNNEL_LOCAL_PORT", "9200"))
+        url = os.getenv(f"{prefix}_URL", "").rstrip("/")
+        if tunnel and not url:
+            url = f"https://127.0.0.1:{local_port}"
         return cls(
-            url=os.getenv(f"{prefix}_URL", "").rstrip("/"),
+            url=url,
             username=os.getenv(f"{prefix}_USERNAME") or os.getenv(f"{fallback}_USERNAME", ""),
             password=os.getenv(f"{prefix}_PASSWORD") or os.getenv(f"{fallback}_PASSWORD", ""),
-            ssl_verify=os.getenv(f"{prefix}_SSL_VERIFY", "true").lower()
-            not in {"0", "false", "no"},
+            ssl_verify=_parse_verify(os.getenv(f"{prefix}_SSL_VERIFY", "true")),
+            tunnel=tunnel,
+            tunnel_local_port=local_port,
+            tunnel_remote=os.getenv(f"{prefix}_TUNNEL_REMOTE", "127.0.0.1:9200"),
+            tsh=os.getenv(f"{prefix}_TSH", ""),
             timeout=int(os.getenv(f"{prefix}_TIMEOUT", "30")),
             max_size=int(os.getenv(f"{prefix}_MAX_SIZE", "200")),
             allow_system_indices=os.getenv(f"{prefix}_ALLOW_SYSTEM_INDICES", "false").lower()
@@ -84,6 +98,18 @@ class IndexerConfig:
             return
         if not self.username or not self.password:
             raise ValueError("WAZUH_INDEXER_USERNAME and WAZUH_INDEXER_PASSWORD are required")
+        if isinstance(self.ssl_verify, str) and not os.path.isfile(self.ssl_verify):
+            raise ValueError(f"WAZUH_INDEXER_SSL_VERIFY CA file not found: {self.ssl_verify}")
+
+
+def _parse_verify(value: str) -> Union[bool, str]:
+    """'true'/'false' style flags, or a path to a CA bundle."""
+    v = value.strip()
+    if v.lower() in {"0", "false", "no"}:
+        return False
+    if v.lower() in {"", "1", "true", "yes"}:
+        return True
+    return os.path.expanduser(v)
 
 
 @dataclass
