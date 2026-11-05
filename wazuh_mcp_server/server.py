@@ -1078,9 +1078,7 @@ class WazuhMCPServer:
                 """Example usage: {"args": {}} or {"args": {"pattern": "wazuh-alerts-*"}}"""
                 try:
                     rows = await self._get_indexer().list_indices(args.pattern or "*")
-                    return self._safe_truncate(
-                        json.dumps({"count": len(rows), "indices": rows}, separators=(",", ":"))
-                    )
+                    return self._fit_rows({"count": len(rows)}, "indices", rows, newest_last=True)
                 except Exception as e:
                     logger.error("Failed to list indices: %s", e)
                     raise ToolError(f"Error listing indices: {e}") from e
@@ -1099,12 +1097,32 @@ class WazuhMCPServer:
                 """Example usage: {"args": {"index": "wazuh-alerts-*", "contains": "data.win"}}"""
                 try:
                     fields = await self._get_indexer().get_fields(args.index, args.contains)
-                    return self._safe_truncate(
-                        json.dumps({"index": args.index, "count": len(fields), "fields": fields}, separators=(",", ":"))
-                    )
+                    rows = [f"{k}:{v}" for k, v in fields.items()]
+                    return self._fit_rows({"index": args.index, "count": len(fields)}, "fields", rows)
                 except Exception as e:
                     logger.error("Failed to get index fields: %s", e)
                     raise ToolError(f"Error getting index fields: {e}") from e
+
+    def _fit_rows(self, head: Dict[str, Any], key: str, rows: List[Any], newest_last: bool = False) -> str:
+        """JSON that always parses: drop whole rows (oldest first if newest_last) until it fits."""
+        limit = self.config.server.max_output_chars
+        kept = list(rows)
+        out = {**head, key: kept}
+        text = json.dumps(out, separators=(",", ":"), default=str)
+        while len(text) > limit and kept:
+            n = max(len(kept) * 3 // 4, len(kept) - 1) if len(kept) > 1 else 0
+            kept = kept[-n:] if (newest_last and n) else kept[:n]
+            out = {
+                **head,
+                key: kept,
+                "truncated": {
+                    "returned": len(kept),
+                    "total": len(rows),
+                    "hint": "narrow the pattern/filter" + (" (oldest dropped)" if newest_last else ""),
+                },
+            }
+            text = json.dumps(out, separators=(",", ":"), default=str)
+        return text
 
     def _format_search(self, data: Dict[str, Any], summarize_alerts: bool = False) -> str:
         """Compact a _search response: total, hits (_index, _id, sort, _source), aggregations.

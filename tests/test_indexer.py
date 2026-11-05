@@ -246,3 +246,17 @@ class TestIndexerTools:
         out = json.loads(result.content[0].text)
         assert out["truncated"]["original_hits"] == 50
         assert len(out["hits"]) < 50
+
+
+@pytest.mark.asyncio
+async def test_list_indices_truncates_to_valid_json(config, indexer_config):
+    config.server.max_output_chars = 1500
+    rows = [{"index": f"wazuh-alerts-4.x-2026.01.{n:02d}", "docs.count": "1"} for n in range(1, 60)]
+    config.indexer = indexer_config
+    server = WazuhMCPServer(config)
+    server._indexer = _client_with(indexer_config, lambda r: httpx.Response(200, json=rows))
+    async with Client(server.app) as c:
+        result = await c.call_tool("ListIndicesTool", {"args": {}})
+    out = json.loads(result.content[0].text)  # must parse
+    assert out["truncated"]["total"] == 59
+    assert out["indices"][-1]["index"].endswith("01.59")  # newest kept
