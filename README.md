@@ -641,7 +641,7 @@ Manager API. Set these to register four extra read-only tools — `SearchAlertsT
 | Variable | Default | |
 |---|---|---|
 | `WAZUH_INDEXER_URL` | *(unset: tools off)* | e.g. `https://wazuh-host:9200` |
-| `WAZUH_INDEXER_USERNAME` / `WAZUH_INDEXER_PASSWORD` | | an indexer (OpenSearch) user — not the Manager API user |
+| `WAZUH_INDEXER_USERNAME` / `WAZUH_INDEXER_PASSWORD` | | an indexer (OpenSearch) user; defaults to `WAZUH_PROD_USERNAME`/`_PASSWORD` when unset (that account must also exist in the indexer) |
 | `WAZUH_INDEXER_SSL_VERIFY` | `true` | |
 | `WAZUH_INDEXER_MAX_SIZE` | `200` | cap on hits per search |
 | `WAZUH_INDEXER_ALLOW_SYSTEM_INDICES` | `false` | allow `.`-prefixed/hidden indices |

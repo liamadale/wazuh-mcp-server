@@ -60,12 +60,16 @@ class IndexerConfig:
         return bool(self.url)
 
     @classmethod
-    def from_env(cls, prefix: str = "WAZUH_INDEXER") -> "IndexerConfig":
-        """Create configuration from environment variables."""
+    def from_env(cls, prefix: str = "WAZUH_INDEXER", fallback: str = "WAZUH_PROD") -> "IndexerConfig":
+        """Create configuration from environment variables.
+
+        Username and password fall back to the Manager API ones (WAZUH_PROD_*) when unset, for
+        setups that use the same read-only account name and password on both services.
+        """
         return cls(
             url=os.getenv(f"{prefix}_URL", "").rstrip("/"),
-            username=os.getenv(f"{prefix}_USERNAME", ""),
-            password=os.getenv(f"{prefix}_PASSWORD", ""),
+            username=os.getenv(f"{prefix}_USERNAME") or os.getenv(f"{fallback}_USERNAME", ""),
+            password=os.getenv(f"{prefix}_PASSWORD") or os.getenv(f"{fallback}_PASSWORD", ""),
             ssl_verify=os.getenv(f"{prefix}_SSL_VERIFY", "true").lower()
             not in {"0", "false", "no"},
             timeout=int(os.getenv(f"{prefix}_TIMEOUT", "30")),

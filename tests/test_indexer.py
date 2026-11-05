@@ -46,6 +46,18 @@ class TestIndexerConfig:
         assert cfg.url == "https://x:9200" and cfg.ssl_verify is False and cfg.enabled
 
 
+    def test_credentials_fall_back_to_manager(self, monkeypatch):
+        monkeypatch.setenv("WAZUH_INDEXER_URL", "https://x:9200")
+        monkeypatch.delenv("WAZUH_INDEXER_USERNAME", raising=False)
+        monkeypatch.delenv("WAZUH_INDEXER_PASSWORD", raising=False)
+        monkeypatch.setenv("WAZUH_PROD_USERNAME", "claude-ro")
+        monkeypatch.setenv("WAZUH_PROD_PASSWORD", "secret")
+        cfg = IndexerConfig.from_env()
+        assert (cfg.username, cfg.password) == ("claude-ro", "secret")
+        monkeypatch.setenv("WAZUH_INDEXER_USERNAME", "other")
+        assert IndexerConfig.from_env().username == "other"
+
+
 class TestIndexValidation:
     @pytest.mark.parametrize("bad", ["", "a/b", "../_cluster", "x?y", "a b", ".opendistro_security"])
     def test_rejects(self, indexer_config, bad):
