@@ -631,3 +631,21 @@ This project is licensed under the GNU Affero General Public License v3.0 only (
 ---
 
 **Made with ❤️ by SOCFortress**
+
+## Wazuh Indexer (alert search)
+
+Alerts, archives and vulnerability state live in the Wazuh Indexer (OpenSearch), not the
+Manager API. Set these to register four extra read-only tools — `SearchAlertsTool`,
+`SearchIndexTool`, `ListIndicesTool`, `GetIndexFieldsTool`:
+
+| Variable | Default | |
+|---|---|---|
+| `WAZUH_INDEXER_URL` | *(unset: tools off)* | e.g. `https://wazuh-host:9200` |
+| `WAZUH_INDEXER_USERNAME` / `WAZUH_INDEXER_PASSWORD` | | an indexer (OpenSearch) user — not the Manager API user |
+| `WAZUH_INDEXER_SSL_VERIFY` | `true` | |
+| `WAZUH_INDEXER_MAX_SIZE` | `200` | cap on hits per search |
+| `WAZUH_INDEXER_ALLOW_SYSTEM_INDICES` | `false` | allow `.`-prefixed/hidden indices |
+
+The client only calls `_cat/indices`, `_mapping`, `_search` and `_count`. Give it a dedicated
+user whose role has only `read`/`indices:admin/mappings/get` on `wazuh-*` plus
+`cluster_composite_ops_ro`.

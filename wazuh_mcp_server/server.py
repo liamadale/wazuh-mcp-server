@@ -5,7 +5,7 @@ Main MCP server implementation.
 import hmac
 import json
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import uvicorn
 from fastmcp import FastMCP
@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 
 from .client import WazuhClient
 from .config import Config
+from .indexer import IndexerClient, build_alert_query
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,106 @@ class GetRuleFilesArgs(BaseModel):
     distinct: Optional[bool] = Field(False, description="Look for distinct values")
 
 
+class ListIndicesArgs(BaseModel):
+    """Arguments for listing Wazuh Indexer indices."""
+
+    pattern: Optional[str] = Field(
+        "*",
+        description="Index name or wildcard pattern, e.g. 'wazuh-alerts-*' (default: all indices)",
+    )
+
+
+class GetIndexFieldsArgs(BaseModel):
+    """Arguments for listing the fields of an index."""
+
+    index: str = Field("wazuh-alerts-*", description="Index name or pattern")
+    contains: Optional[str] = Field(
+        None, description="Only return fields whose path contains this text (e.g. 'win.eventdata')"
+    )
+
+
+class SearchIndexArgs(BaseModel):
+    """Arguments for a raw search against any index."""
+
+    index: str = Field(
+        ...,
+        description="Index name, pattern or comma list (e.g. 'wazuh-alerts-*', 'wazuh-archives-*', 'wazuh-states-vulnerabilities-*')",
+    )
+    query: Optional[Dict[str, Any]] = Field(
+        None,
+        description="OpenSearch query DSL clause (the value of 'query'), e.g. {'term': {'rule.id': '5710'}}",
+    )
+    query_string: Optional[str] = Field(
+        None,
+        description="Lucene query string, e.g. 'rule.level:>=10 AND agent.name:halcyon'. Combined with 'query' using AND.",
+    )
+    time_field: Optional[str] = Field("timestamp", description="Field used by time_from/time_to")
+    time_from: Optional[str] = Field(
+        None, description="Start of time range, e.g. 'now-24h' or '2026-11-05T00:00:00Z'"
+    )
+    time_to: Optional[str] = Field(None, description="End of time range (default: now)")
+    size: Optional[int] = Field(20, description="Number of hits to return (0 for aggregations only)")
+    sort: Optional[List[Dict[str, Any]]] = Field(
+        None, description="Sort clauses, e.g. [{'timestamp': 'desc'}] (default for time ranges)"
+    )
+    fields: Optional[List[str]] = Field(
+        None, description="Only return these _source fields, e.g. ['timestamp','rule.description']"
+    )
+    aggs: Optional[Dict[str, Any]] = Field(
+        None, description="Aggregations, e.g. {'by_rule': {'terms': {'field': 'rule.id', 'size': 20}}}"
+    )
+    search_after: Optional[List[Any]] = Field(
+        None, description="Sort values of the last hit from the previous page, for paging"
+    )
+    count_only: Optional[bool] = Field(False, description="Return only the number of matches")
+
+
+class SearchAlertsArgs(BaseModel):
+    """Arguments for searching Wazuh alerts."""
+
+    time_from: Optional[str] = Field("now-24h", description="Start of time range (default now-24h)")
+    time_to: Optional[str] = Field("now", description="End of time range (default now)")
+    min_level: Optional[int] = Field(None, description="Minimum rule.level (0-15), e.g. 7")
+    max_level: Optional[int] = Field(None, description="Maximum rule.level")
+    agent: Optional[str] = Field(None, description="Agent ID, name or IP")
+    rule_id: Optional[str] = Field(None, description="Rule ID, e.g. '5710'")
+    rule_group: Optional[str] = Field(None, description="Rule group, e.g. 'authentication_failed'")
+    mitre_technique: Optional[str] = Field(
+        None, description="MITRE ATT&CK technique ID or name, e.g. 'T1110'"
+    )
+    text: Optional[str] = Field(
+        None, description="Extra Lucene query string, e.g. 'data.srcip:10.0.0.5' or 'full_log:*sudo*'"
+    )
+    size: Optional[int] = Field(20, description="Number of alerts to return, newest first")
+    fields: Optional[List[str]] = Field(
+        None, description="_source fields to return (default: a compact set of key alert fields)"
+    )
+    summarize: Optional[bool] = Field(
+        True, description="Include counts by level, top rules and top agents for the whole match"
+    )
+    index: Optional[str] = Field("wazuh-alerts-*", description="Alerts index pattern")
+
+
+DEFAULT_ALERT_FIELDS = [
+    "timestamp",
+    "agent.id",
+    "agent.name",
+    "rule.id",
+    "rule.level",
+    "rule.description",
+    "rule.groups",
+    "rule.mitre.id",
+    "rule.firedtimes",
+    "data.srcip",
+    "data.srcuser",
+    "data.dstuser",
+    "data.win.system.eventID",
+    "syscheck.path",
+    "syscheck.event",
+    "location",
+]
+
+
 # Tool name -> (category, writes). `writes` marks tools that change state on the Wazuh manager;
 # they are not registered when WAZUH_READ_ONLY is true. Every current tool only reads.
 # AuthenticateTool only refreshes this server's own JWT.
@@ -251,6 +352,10 @@ TOOL_META: Dict[str, Tuple[str, bool]] = {
     "GetRuleFilesTool": ("rules", False),
     "GetAgentSCATool": ("sca", False),
     "GetSCAPolicyChecksTool": ("sca", False),
+    "SearchAlertsTool": ("indexer", False),
+    "SearchIndexTool": ("indexer", False),
+    "ListIndicesTool": ("indexer", False),
+    "GetIndexFieldsTool": ("indexer", False),
 }
 
 
@@ -289,10 +394,15 @@ class WazuhMCPServer:
     def __init__(self, config: Config) -> None:
         self.config = config
         self._client: Optional[WazuhClient] = None
+        self._indexer: Optional[IndexerClient] = None
         self.app = FastMCP(name="Wazuh MCP Server", version="0.2.0")
 
         # Register tools
         self._register_tools()
+        if config.indexer.enabled:
+            self._register_indexer_tools()
+        else:
+            logger.info("WAZUH_INDEXER_URL not set: indexer (alert search) tools not registered")
 
         @self.app.custom_route("/healthz", methods=["GET"], include_in_schema=False)
         async def healthz(_request: Request) -> JSONResponse:
@@ -817,6 +927,264 @@ class WazuhMCPServer:
                     logger.error("Failed to get rule files: %s", e)
                     raise ToolError(f"Error retrieving rule files: {str(e)}") from e
 
+    def _get_indexer(self) -> IndexerClient:
+        """Get or create the Wazuh Indexer client."""
+        if self._indexer is None:
+            self._indexer = IndexerClient(self.config.indexer)
+        return self._indexer
+
+    def _register_indexer_tools(self) -> None:
+        """Register read-only Wazuh Indexer (OpenSearch) search tools."""
+
+        if self._enabled("SearchAlertsTool"):
+
+            @self.app.tool(
+                name="SearchAlertsTool",
+                description=(
+                    "Search Wazuh security alerts (wazuh-alerts-*) in the Wazuh Indexer. Defaults to the "
+                    "last 24 hours, newest first, with a summary of counts by level, top rules and top "
+                    "agents across ALL matches. Filter by min_level/max_level, agent (ID, name or IP), "
+                    "rule_id, rule_group, mitre_technique, or a Lucene 'text' query. Start here for "
+                    "'what happened' questions; use SearchIndexTool for anything custom."
+                ),
+            )
+            async def search_alerts_tool(args: SearchAlertsArgs):
+                """Search alerts with common filters and an optional summary.
+
+                Example usage:
+                    {"args": {}}  -> last 24h, summary + 20 newest alerts
+                    {"args": {"min_level": 10, "time_from": "now-7d"}}
+                    {"args": {"agent": "halcyon", "rule_group": "authentication_failed"}}
+                    {"args": {"text": "data.srcip:192.168.1.50", "size": 50, "summarize": false}}
+                """
+                try:
+                    query = build_alert_query(
+                        time_from=args.time_from or "now-24h",
+                        time_to=args.time_to or "now",
+                        min_level=args.min_level,
+                        max_level=args.max_level,
+                        agent=args.agent,
+                        rule_id=args.rule_id,
+                        rule_group=args.rule_group,
+                        mitre_technique=args.mitre_technique,
+                        text=args.text,
+                    )
+                    body: Dict[str, Any] = {
+                        "query": query,
+                        "size": args.size if args.size is not None else 20,
+                        "sort": [{"timestamp": "desc"}],
+                        "_source": args.fields or DEFAULT_ALERT_FIELDS,
+                    }
+                    if args.summarize:
+                        body["aggs"] = {
+                            "by_level": {"terms": {"field": "rule.level", "size": 16, "order": {"_key": "desc"}}},
+                            "top_rules": {
+                                "terms": {"field": "rule.id", "size": 25},
+                                "aggs": {
+                                    "description": {"terms": {"field": "rule.description", "size": 1}},
+                                    "level": {"max": {"field": "rule.level"}},
+                                    "agents": {"terms": {"field": "agent.name", "size": 5}},
+                                    "last_seen": {"max": {"field": "timestamp"}},
+                                },
+                            },
+                            "top_agents": {
+                                "terms": {"field": "agent.name", "size": 25},
+                                "aggs": {"max_level": {"max": {"field": "rule.level"}}},
+                            },
+                        }
+                    index = args.index or "wazuh-alerts-*"
+                    data = await self._get_indexer().search(index, body)
+                    return self._format_search(data, summarize_alerts=bool(args.summarize))
+                except ToolError:
+                    raise
+                except Exception as e:
+                    logger.error("Failed to search alerts: %s", e)
+                    raise ToolError(f"Error searching alerts: {e}") from e
+
+        if self._enabled("SearchIndexTool"):
+
+            @self.app.tool(
+                name="SearchIndexTool",
+                description=(
+                    "Run a read-only search against ANY Wazuh Indexer index or pattern (alerts, archives, "
+                    "vulnerability states, monitoring, statistics, custom indices). Accepts OpenSearch "
+                    "query DSL ('query'), a Lucene 'query_string', an optional time range, sort, _source "
+                    "field selection, aggregations and search_after paging. Use ListIndicesTool to see "
+                    "what exists and GetIndexFieldsTool to find field names."
+                ),
+            )
+            async def search_index_tool(args: SearchIndexArgs):
+                """Generic read-only _search / _count.
+
+                Example usage:
+                    {"args": {"index": "wazuh-archives-*", "query_string": "agent.name:teleport AND full_log:*sshd*", "time_from": "now-1h"}}
+                    {"args": {"index": "wazuh-states-vulnerabilities-*", "query": {"term": {"vulnerability.severity": "Critical"}}, "time_field": null}}
+                    {"args": {"index": "wazuh-alerts-*", "size": 0, "time_from": "now-7d", "aggs": {"by_day": {"date_histogram": {"field": "timestamp", "calendar_interval": "day"}}}}}
+                """
+                try:
+                    must: List[Dict[str, Any]] = []
+                    filters: List[Dict[str, Any]] = []
+                    if args.query:
+                        must.append(args.query)
+                    if args.query_string:
+                        must.append(
+                            {"query_string": {"query": args.query_string, "lenient": True, "default_operator": "AND"}}
+                        )
+                    if args.time_from or args.time_to:
+                        if not args.time_field:
+                            raise ToolError("time_field is required when time_from/time_to is set")
+                        rng: Dict[str, str] = {}
+                        if args.time_from:
+                            rng["gte"] = args.time_from
+                        rng["lte"] = args.time_to or "now"
+                        filters.append({"range": {args.time_field: rng}})
+                    query: Dict[str, Any] = (
+                        {"bool": {"must": must, "filter": filters}} if (must or filters) else {"match_all": {}}
+                    )
+                    indexer = self._get_indexer()
+                    if args.count_only:
+                        data = await indexer.count(args.index, query)
+                        return json.dumps({"index": args.index, "count": data.get("count")})
+                    body: Dict[str, Any] = {"query": query, "size": args.size if args.size is not None else 20}
+                    if args.sort:
+                        body["sort"] = args.sort
+                    elif filters and args.time_field:
+                        body["sort"] = [{args.time_field: "desc"}]
+                    if args.fields:
+                        body["_source"] = args.fields
+                    if args.aggs:
+                        body["aggs"] = args.aggs
+                    if args.search_after:
+                        body["search_after"] = args.search_after
+                        body.setdefault("sort", [{"_doc": "asc"}])
+                    data = await indexer.search(args.index, body)
+                    return self._format_search(data)
+                except ToolError:
+                    raise
+                except Exception as e:
+                    logger.error("Failed to search index: %s", e)
+                    raise ToolError(f"Error searching index: {e}") from e
+
+        if self._enabled("ListIndicesTool"):
+
+            @self.app.tool(
+                name="ListIndicesTool",
+                description=(
+                    "List Wazuh Indexer indices matching a pattern with health, document count, size (MB) "
+                    "and creation date. Hidden/system indices (starting with '.') are excluded."
+                ),
+            )
+            async def list_indices_tool(args: ListIndicesArgs):
+                """Example usage: {"args": {}} or {"args": {"pattern": "wazuh-alerts-*"}}"""
+                try:
+                    rows = await self._get_indexer().list_indices(args.pattern or "*")
+                    return self._safe_truncate(
+                        json.dumps({"count": len(rows), "indices": rows}, separators=(",", ":"))
+                    )
+                except Exception as e:
+                    logger.error("Failed to list indices: %s", e)
+                    raise ToolError(f"Error listing indices: {e}") from e
+
+        if self._enabled("GetIndexFieldsTool"):
+
+            @self.app.tool(
+                name="GetIndexFieldsTool",
+                description=(
+                    "List the fields (and their types) of a Wazuh Indexer index or pattern, from its "
+                    "mapping. Use 'contains' to narrow it (e.g. 'win.eventdata', 'srcip'). Use this to "
+                    "find the right field names before writing a SearchIndexTool query."
+                ),
+            )
+            async def get_index_fields_tool(args: GetIndexFieldsArgs):
+                """Example usage: {"args": {"index": "wazuh-alerts-*", "contains": "data.win"}}"""
+                try:
+                    fields = await self._get_indexer().get_fields(args.index, args.contains)
+                    return self._safe_truncate(
+                        json.dumps({"index": args.index, "count": len(fields), "fields": fields}, separators=(",", ":"))
+                    )
+                except Exception as e:
+                    logger.error("Failed to get index fields: %s", e)
+                    raise ToolError(f"Error getting index fields: {e}") from e
+
+    def _format_search(self, data: Dict[str, Any], summarize_alerts: bool = False) -> str:
+        """Compact a _search response: total, hits (_index, _id, sort, _source), aggregations.
+
+        When it is too long, hits are dropped from the end and `truncated` says how many were kept.
+        """
+        hits_block = data.get("hits", {}) or {}
+        total = hits_block.get("total")
+        if isinstance(total, dict):
+            total = {"value": total.get("value"), "relation": total.get("relation")}
+        hits = [
+            {
+                "_index": h.get("_index"),
+                "_id": h.get("_id"),
+                **({"sort": h["sort"]} if "sort" in h else {}),
+                **(h.get("_source") or {}),
+            }
+            for h in hits_block.get("hits", [])
+        ]
+        out: Dict[str, Any] = {"total": total, "took_ms": data.get("took")}
+        aggs = data.get("aggregations")
+        if aggs:
+            out["aggregations"] = self._summarize_alert_aggs(aggs) if summarize_alerts else aggs
+        if data.get("timed_out"):
+            out["timed_out"] = True
+        out["hits"] = hits
+        if hits and "sort" in hits[-1]:
+            out["next_search_after"] = hits[-1]["sort"]
+
+        limit = self.config.server.max_output_chars
+        text = json.dumps(out, separators=(",", ":"), default=str)
+        original = len(hits)
+        kept = hits
+        while len(text) > limit and kept:
+            kept = kept[: max(len(kept) * 3 // 4, len(kept) - 1)] if len(kept) > 1 else []
+            out["hits"] = kept
+            out["truncated"] = {
+                "returned_hits": len(kept),
+                "original_hits": original,
+                "hint": "lower 'size', use 'fields' to select fewer fields, or page with search_after",
+            }
+            if kept and "sort" in kept[-1]:
+                out["next_search_after"] = kept[-1]["sort"]
+            text = json.dumps(out, separators=(",", ":"), default=str)
+        return self._safe_truncate(text, limit)
+
+    @staticmethod
+    def _summarize_alert_aggs(aggs: Dict[str, Any]) -> Dict[str, Any]:
+        """Flatten the SearchAlertsTool aggregations into compact rows."""
+        summary: Dict[str, Any] = {}
+        if "by_level" in aggs:
+            summary["by_level"] = {
+                str(b["key"]): b["doc_count"] for b in aggs["by_level"].get("buckets", [])
+            }
+        if "top_rules" in aggs:
+            rows = []
+            for b in aggs["top_rules"].get("buckets", []):
+                desc = (b.get("description", {}).get("buckets") or [{}])[0].get("key")
+                rows.append(
+                    {
+                        "rule_id": b["key"],
+                        "level": (b.get("level") or {}).get("value"),
+                        "count": b["doc_count"],
+                        "description": desc,
+                        "agents": {a["key"]: a["doc_count"] for a in b.get("agents", {}).get("buckets", [])},
+                        "last_seen": (b.get("last_seen") or {}).get("value_as_string"),
+                    }
+                )
+            summary["top_rules"] = rows
+        if "top_agents" in aggs:
+            summary["top_agents"] = [
+                {
+                    "agent": b["key"],
+                    "count": b["doc_count"],
+                    "max_level": (b.get("max_level") or {}).get("value"),
+                }
+                for b in aggs["top_agents"].get("buckets", [])
+            ]
+        return summary
+
     def _safe_truncate(self, text: str, max_length: Optional[int] = None) -> str:
         """Cut text to the output limit, saying how much was cut."""
         max_length = max_length or self.config.server.max_output_chars
@@ -926,6 +1294,8 @@ class WazuhMCPServer:
         """Close the server and cleanup resources."""
         if self._client:
             await self._client.close()
+        if self._indexer:
+            await self._indexer.close()
 
 
 def create_server(config: Config = None) -> WazuhMCPServer:

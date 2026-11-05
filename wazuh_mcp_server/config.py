@@ -41,6 +41,48 @@ class WazuhConfig:
 
 
 @dataclass
+class IndexerConfig:
+    """Configuration for the Wazuh Indexer (OpenSearch), where alerts and archives are stored.
+
+    Optional: the indexer tools are registered only when a URL is set.
+    """
+
+    url: str = ""
+    username: str = ""
+    password: str = ""
+    ssl_verify: bool = True
+    timeout: int = 30
+    max_size: int = 200
+    allow_system_indices: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.url)
+
+    @classmethod
+    def from_env(cls, prefix: str = "WAZUH_INDEXER") -> "IndexerConfig":
+        """Create configuration from environment variables."""
+        return cls(
+            url=os.getenv(f"{prefix}_URL", "").rstrip("/"),
+            username=os.getenv(f"{prefix}_USERNAME", ""),
+            password=os.getenv(f"{prefix}_PASSWORD", ""),
+            ssl_verify=os.getenv(f"{prefix}_SSL_VERIFY", "true").lower()
+            not in {"0", "false", "no"},
+            timeout=int(os.getenv(f"{prefix}_TIMEOUT", "30")),
+            max_size=int(os.getenv(f"{prefix}_MAX_SIZE", "200")),
+            allow_system_indices=os.getenv(f"{prefix}_ALLOW_SYSTEM_INDICES", "false").lower()
+            in {"1", "true", "yes"},
+        )
+
+    def validate(self) -> None:
+        """Validate configuration (only when the indexer is enabled)."""
+        if not self.enabled:
+            return
+        if not self.username or not self.password:
+            raise ValueError("WAZUH_INDEXER_USERNAME and WAZUH_INDEXER_PASSWORD are required")
+
+
+@dataclass
 class ServerConfig:
     """Configuration for the MCP server."""
 
@@ -84,15 +126,21 @@ class Config:
 
     wazuh: WazuhConfig
     server: ServerConfig
+    indexer: IndexerConfig = field(default_factory=IndexerConfig)
 
     @classmethod
     def from_env(cls) -> "Config":
         """Create configuration from environment variables."""
-        return cls(wazuh=WazuhConfig.from_env(), server=ServerConfig.from_env())
+        return cls(
+            wazuh=WazuhConfig.from_env(),
+            server=ServerConfig.from_env(),
+            indexer=IndexerConfig.from_env(),
+        )
 
     def validate(self) -> None:
         """Validate all configuration."""
         self.wazuh.validate()
+        self.indexer.validate()
 
     def setup_logging(self) -> None:
         """Setup logging configuration."""
