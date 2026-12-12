@@ -35,6 +35,9 @@ class IndexerClient:
         verify = config.ssl_verify
         if isinstance(verify, str):
             verify = ssl.create_default_context(cafile=verify)
+            # Python 3.13+ sets VERIFY_X509_STRICT by default, which rejects the root CA that
+            # wazuh-certs-tool generates (no keyUsage extension). Chain and hostname checks stay on.
+            verify.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
         self._client = httpx.AsyncClient(
             base_url=config.url,
             verify=verify,
